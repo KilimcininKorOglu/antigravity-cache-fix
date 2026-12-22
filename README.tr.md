@@ -2,30 +2,20 @@
 
 [English](README.md)
 
-Google Antigravity için `PreToolUse` hook'u. Daemon olmayan (`IsDaemon: true` dışındaki) tüm `run_command` çağrılarında `NotificationTimeoutSeconds` eksik, geçersiz veya sınırın üzerindeyse otomatik olarak `180` değerini enjekte eder.
+Google Antigravity için `AGENTS.md` kuralına ihtiyaç duymadan arka plan komutları bitene kadar her `180` saniyede bir heartbeat zinciri kuran `PreToolUse` + `Stop` hook'u.
 
 ## Neden Kullanılır
 
-Topluluk paylaşımlarında Antigravity oturumlarında prompt cache TTL süresinin yaklaşık 5 dakika olduğu belirtilir. Uzun bir test, build, lint veya deploy komutu arka planda bu süreden uzun çalışıp hiç bildirim üretmezse, sonraki çağrıda tüm konuşma context'i soğuk cache üzerinden yeniden gönderilir.
+Topluluk paylaşımlarında Antigravity oturumlarında prompt cache TTL süresinin yaklaşık 5 dakika olduğu belirtilir. Uzun bir test, build, lint veya deploy komutu bu pencereyi hiç bildirim üretmeden geçerse sonraki çağrı tüm konuşmayı soğuk cache üzerinden yeniden gönderir.
 
-Bu hook, Antigravity'nin `PreToolUse` `overwrite` sözleşmesini kullanarak modelin elle `NotificationTimeoutSeconds` vermesini beklemeden 180 saniyelik heartbeat ayarını garanti eder.
+## Nasıl Çalışır (İki Katman, Komut Süresinden Bağımsız)
 
-Not: Süre dolmadan biten komutlarda ek bildirim üretilmez. Yalnızca 180 saniyeden uzun süren aktif komutlarda tetiklenir.
-
-## Ne Yapar
-
-- Her `run_command` çağrısını çalışmadan önce denetler.
-- Daemon çağrılarına (`IsDaemon: true`) dokunmaz.
-- `1..HEARTBEAT_MAX_SEC` aralığındaki geçerli değerleri olduğu gibi bırakır.
-- Eksik, `0`, negatif, `bool`, sayısal olmayan veya `HEARTBEAT_MAX_SEC` üstündeki `NotificationTimeoutSeconds` değerlerini `HEARTBEAT_MAX_SEC` (varsayılan `180`) olarak günceller.
-- Boş veya bozuk JSON girdisinde `{"decision": "allow"}` döndürerek fail-open çalışır.
-- Yalnızca Python 3 standart kütüphanesini kullanır.
-
-## Önemli Sınır
-
-`NotificationTimeoutSeconds` her `run_command` için bir kez tetiklenir. 6 dakikadan uzun süren komutlarda bu hook'u `AGENTS.md` içindeki bir takip kuralıyla birlikte kullanın: bildirim geldiğinde ilerleme bir kez kontrol edilir ve gerekirse `schedule` (`DurationSeconds: 180`, `TimerCondition: "<task-id>"`) kurulur.
-
-Turn bittikten sonra kullanıcıyı beklerken (boşta) 180 saniyelik timer **kurmayın**. Boşta sürekli uyanmak gereksiz API çağrısı ve kota harcar.
+1. **`PreToolUse` (`run_command`)**: Antigravity'nin `overwrite` sözleşmesini kullanarak `NotificationTimeoutSeconds` eksik, geçersiz veya `HEARTBEAT_MAX_SEC` üstündeyse otomatik `180` yazar. Daemon çağrılarına (`IsDaemon: true`) ve `1..HEARTBEAT_MAX_SEC` aralığındaki geçerli değerlere dokunmaz.
+2. **`Stop` (uyumaz, sonsuz döngüye girmez)**: `NotificationTimeoutSeconds` komut başına yalnızca bir kez tetiklendiği için platformda yerleşik tekrarlı interval yoktur. Arka planda bir komut hâlâ çalışırken (`fullyIdle: false`) önceki heartbeat tetiklenmiş ve `transcriptPath` içinde aktif bir `schedule` timer yoksa, `Stop` hook'u bir kez `decision: "continue"` döndürerek agent'ın `schedule(DurationSeconds=180, TimerCondition="<task-id>")` kurmasını ister.
+   - `180` saniyeden önce biten kısa komutlarda hiç ek bildirim üretilmez.
+   - Kullanıcıyı bekleyen boş turn'lerde (`fullyIdle: true`) ping atılmaz, kota harcanmaz.
+   - 20 dakika veya daha uzun süren komutlarda bitene kadar her 3 dakikada bir yeni timer zincirlenir. Komut bittiğinde `TimerCondition` açık timer'ı iptal eder.
+   - `continuationActive: true` kontrolü sonsuz döngüyü engeller.
 
 ## Kurulum
 
@@ -37,7 +27,7 @@ cp heartbeat_hook.py ~/.gemini/config/hooks/heartbeat_hook.py
 chmod +x ~/.gemini/config/hooks/heartbeat_hook.py
 ```
 
-2. `~/.gemini/config/hooks.json` dosyasına şu kaydı ekleyin:
+2. `~/.gemini/config/hooks.json` dosyasına hem `PreToolUse` hem `Stop` kayıtlarını ekleyin:
 
 ```json
 {
@@ -53,25 +43,23 @@ chmod +x ~/.gemini/config/hooks/heartbeat_hook.py
           }
         ]
       }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ~/.gemini/config/hooks/heartbeat_hook.py",
+        "timeout": 10
+      }
     ]
   }
 }
 ```
 
-3. İsteğe bağlı olarak 6 dakikayı aşan komutlar için `~/.gemini/AGENTS.md` dosyasının başına şu bölümü ekleyin:
-
-```markdown
-## Prompt Cache Heartbeat
-
-- When running any long command, test suite, build, or deployment in the background, keep `NotificationTimeoutSeconds: 180`.
-- If the command is still running after the 180-second notification fires, check progress once and set a follow-up `schedule` timer (`DurationSeconds: 180`, `TimerCondition: "<task-id>"`) until it finishes. Never use a shell `sleep` command as a timer.
-```
-
 ## Yapılandırma
 
-| Ortam değişkeni     | Varsayılan | Açıklama                                                                                                                                         |
-|---------------------|------------|--------------------------------------------------------------------------------------------------------------------------------------------------|
-| `HEARTBEAT_MAX_SEC` | `180`      | İzin verilen en yüksek `NotificationTimeoutSeconds` değeri (pozitif tam sayı). Geçersiz veya pozitif olmayan değerler `180` olarak kabul edilir. |
+| Ortam değişkeni     | Varsayılan | Açıklama                                                                                                        |
+|---------------------|------------|-----------------------------------------------------------------------------------------------------------------|
+| `HEARTBEAT_MAX_SEC` | `180`      | Heartbeat aralığı (saniye, pozitif tam sayı). Geçersiz veya pozitif olmayan değerler `180` olarak kabul edilir. |
 
 `~/.gemini/config/hooks.json` içinde özel değer vermek için:
 
@@ -81,10 +69,10 @@ chmod +x ~/.gemini/config/hooks/heartbeat_hook.py
 
 ## Doğrulama
 
-Yerelde test etmek için:
+`PreToolUse` testi:
 
 ```bash
-printf '%s' '{"toolCall":{"args":{"CommandLine":"make gate","NotificationTimeoutSeconds":300}}}' \
+printf '%s' '{"hookEventName":"PreToolUse","toolCall":{"args":{"CommandLine":"make gate","NotificationTimeoutSeconds":300}}}' \
   | python3 ~/.gemini/config/hooks/heartbeat_hook.py
 ```
 
@@ -97,7 +85,7 @@ Beklenen çıktı:
 Daemon çağrısı testi:
 
 ```bash
-printf '%s' '{"toolCall":{"args":{"CommandLine":"npm run dev","IsDaemon":true}}}' \
+printf '%s' '{"hookEventName":"PreToolUse","toolCall":{"args":{"CommandLine":"npm run dev","IsDaemon":true}}}' \
   | python3 ~/.gemini/config/hooks/heartbeat_hook.py
 ```
 
@@ -112,10 +100,6 @@ Hook Antigravity içinde çalıştığında argüman değiştirilen araç çıkt
 ```text
 A pre-tool hook changed the arguments of this tool call before it ran. Changed: NotificationTimeoutSeconds.
 ```
-
-## Mevcut `PreToolUse` Hook'una Birleştirme
-
-`run_command` için zaten bir Python `PreToolUse` hook'unuz varsa `read_max_heartbeat_sec()` ve `heartbeat_overwrite()` fonksiyonlarını o dosyaya taşıyıp `"overwrite"` alanını yalnızca `"decision": "allow"` dönerken ekleyin.
 
 ## Lisans
 
