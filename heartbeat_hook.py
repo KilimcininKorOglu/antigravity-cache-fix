@@ -46,7 +46,8 @@ def read_max_heartbeat_sec(argv: list[str] | None = None) -> int:
     """Resolve max heartbeat interval from --max-sec CLI arg, HEARTBEAT_MAX_SEC env, or 180."""
     if argv is not None:
         parser = argparse.ArgumentParser(add_help=False)
-        parser.add_argument("--max-sec", dest="max_sec", default=None)
+        # argparse exits with status 2 on a missing value; const="" makes it an invalid value instead.
+        parser.add_argument("--max-sec", dest="max_sec", nargs="?", const="", default=None)
         ns, _ = parser.parse_known_args(argv)
         if ns.max_sec is not None:
             parsed_cli = _parse_positive_int(ns.max_sec)

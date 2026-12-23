@@ -127,6 +127,21 @@ class TestConfigAndCLI(unittest.TestCase):
             {"decision": "allow", "overwrite": {"NotificationTimeoutSeconds": 150}},
         )
 
+    def test_max_sec_flag_without_value_falls_back_to_default(self) -> None:
+        proc = subprocess.run(
+            [sys.executable, str(HOOK_SCRIPT), "--max-sec"],
+            input=json.dumps({"hookEventName": "PreToolUse", "toolCall": {"args": {"CommandLine": "pytest"}}}),
+            capture_output=True,
+            text=True,
+            check=False,
+            env={**os.environ, "HEARTBEAT_MAX_SEC": "150"},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            json.loads(proc.stdout),
+            {"decision": "allow", "overwrite": {"NotificationTimeoutSeconds": 180}},
+        )
+
 
 class TestStopStateMachine(unittest.TestCase):
     def test_stop_guards_idle_continuation_and_termination_reason(self) -> None:
