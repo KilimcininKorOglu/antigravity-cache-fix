@@ -1,0 +1,12 @@
+{
+  "name": "antigravity-cache-fix",
+  "displayName": "Antigravity Cache Heartbeat Fix",
+  "version": "1.0.0",
+  "description": "Keeps Antigravity prompt cache warm during long-running background commands with automatic 180-second PreToolUse and Stop heartbeats.",
+  "author": {
+    "name": "KilimcininKorOglu",
+    "url": "https://github.com/KilimcininKorOglu"
+  },
+  "homepage": "https://github.com/KilimcininKorOglu/antigravity-cache-fix",
+  "repository": "https://github.com/KilimcininKorOglu/antigravity-cache-fix"
+}

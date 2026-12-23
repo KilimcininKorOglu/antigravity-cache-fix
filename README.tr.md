@@ -19,6 +19,22 @@ Topluluk paylaşımlarında Antigravity oturumlarında prompt cache TTL süresin
 
 ## Kurulum
 
+### Seçenek 1: Antigravity Eklentisi Olarak Kurulum (Önerilen)
+
+Repoyu doğrudan Antigravity plugins dizinine klonlayın — global `~/.gemini/config/hooks.json` dosyasını elle düzenlemeniz gerekmez ve **Customizations → Plugins** ekranından canlı olarak açıp kapatabilirsiniz:
+
+**macOS / Linux:**
+```bash
+git clone https://github.com/KilimcininKorOglu/antigravity-cache-fix.git ~/.gemini/config/plugins/antigravity-cache-fix
+```
+
+**Windows (PowerShell):**
+```powershell
+git clone https://github.com/KilimcininKorOglu/antigravity-cache-fix.git "$env:USERPROFILE\.gemini\config\plugins\antigravity-cache-fix"
+```
+
+### Seçenek 2: Manuel Kurulum
+
 1. `heartbeat_hook.py` dosyasını Antigravity hooks dizinine kopyalayın:
 
 ```bash
