@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 import json
 import os
 from pathlib import Path
@@ -22,6 +22,10 @@ TASK_CANCELLED_RE = re.compile(r'Task\s+"([^"\s]+)"\s+cancel+ed\.')
 TASK_SENDER_RE = re.compile(r"sender=([^\s\"'<>]+)")
 TERMINAL_RESULT_RE = re.compile(r"(?:finished|was cancel+ed|failed) with result:")
 STILL_RUNNING_RE = re.compile(r"Background command is still running after")
+STEP_TYPE_RE = re.compile(r'"(?:PLANNER_RESPONSE|GENERIC|SYSTEM_MESSAGE)"')
+
+# Stands in for the tool call of a GENERIC step that has no matching call.
+UNKNOWN_CALL: dict[str, Any] = {"name": "", "ignored": False, "timer_cond": "never", "kill_target": ""}
 
 
 def _parse_positive_int(raw: Any) -> int | None:
@@ -108,138 +112,106 @@ def _decode_arg(value: Any) -> Any:
     return value
 
 
-def _discard_task(
-    tid: str,
-    active_cmds: set[str],
-    notified_cmds: set[str],
-    active_timers: dict[str, str],
-    needs_timer: set[str],
-) -> None:
-    """Remove a terminated/killed task and any timers conditioned on it."""
-    if not tid:
-        return
-    active_cmds.discard(tid)
-    notified_cmds.discard(tid)
-    active_timers.pop(tid, None)
-    needs_timer.discard(tid)
-    for t_id, cond in list(active_timers.items()):
-        if cond == tid:
-            del active_timers[t_id]
-    if not active_cmds:
-        active_timers.clear()
-        needs_timer.clear()
-    elif not active_timers and (active_cmds & notified_cmds):
-        needs_timer.update(active_cmds & notified_cmds)
+def _text_arg(args: dict[str, Any], key: str) -> str:
+    """Return a trimmed string argument, or an empty string when it is missing or not text."""
+    value = args.get(key)
+    return value.strip() if isinstance(value, str) else ""
 
 
-def _extract_tool_meta(
-    tc: dict[str, Any],
-    max_sec: int,
-    active_cmds: set[str],
-    notified_cmds: set[str],
-    active_timers: dict[str, str],
-    needs_timer: set[str],
-) -> dict[str, Any]:
-    """Parse a single tool_call entry from PLANNER_RESPONSE and apply side effects like kill."""
+def _is_ignored_call(name: str, args: dict[str, Any], timer_cond: str, max_sec: int) -> bool:
+    """Tell whether a task needs no heartbeat: a daemon, a cron job or a long unrelated reminder."""
+    if args.get("IsDaemon") is True or args.get("CronExpression"):
+        return True
+    duration = _parse_positive_int(args.get("DurationSeconds")) or 0
+    return name == "schedule" and timer_cond == "never" and duration > max_sec
+
+
+def _parse_tool_call(tc: dict[str, Any], max_sec: int) -> dict[str, Any]:
+    """Reduce a PLANNER_RESPONSE tool call to the fields the replay needs."""
     name = str(tc.get("name", ""))
     raw_args = tc.get("args")
-    args = raw_args if isinstance(raw_args, dict) else {}
-    decoded = {k: _decode_arg(v) for k, v in args.items()}
-
-    if name == "manage_task" and decoded.get("Action") == "kill":
-        target = decoded.get("TaskId")
-        if isinstance(target, str):
-            _discard_task(target.strip(), active_cmds, notified_cmds, active_timers, needs_timer)
-
-    is_daemon = decoded.get("IsDaemon") is True
-    is_cron = bool(decoded.get("CronExpression"))
-    cond_raw = decoded.get("TimerCondition")
-    timer_cond = cond_raw.strip() if isinstance(cond_raw, str) and cond_raw.strip() else "never"
-    duration = _parse_positive_int(decoded.get("DurationSeconds"))
-    is_long_unrelated_timer = (
-        name == "schedule"
-        and duration is not None
-        and duration > max_sec
-        and timer_cond == "never"
-    )
+    args = {k: _decode_arg(v) for k, v in raw_args.items()} if isinstance(raw_args, dict) else {}
+    timer_cond = _text_arg(args, "TimerCondition") or "never"
+    is_kill = name == "manage_task" and args.get("Action") == "kill"
     return {
         "name": name,
-        "is_daemon": is_daemon,
-        "is_cron": is_cron,
-        "is_long_unrelated_timer": is_long_unrelated_timer,
+        "ignored": _is_ignored_call(name, args, timer_cond, max_sec),
         "timer_cond": timer_cond,
+        "kill_target": _text_arg(args, "TaskId") if is_kill else "",
     }
 
 
-def _record_generic_step(
-    content: str,
-    tc_meta: dict[str, Any] | None,
-    active_cmds: set[str],
-    notified_cmds: set[str],
-    active_timers: dict[str, str],
-    needs_timer: set[str],
-) -> None:
-    """Process a GENERIC step (task cancellation or newly backgrounded task/timer)."""
-    cancel_m = TASK_CANCELLED_RE.search(content)
-    if cancel_m:
-        _discard_task(cancel_m.group(1), active_cmds, notified_cmds, active_timers, needs_timer)
-        return
+class _TranscriptState:
+    """Background tasks that are open at the current position of the transcript replay."""
 
-    match = TASK_START_RE.search(content)
-    if not match:
-        return
-    tid = match.group(1)
+    def __init__(self) -> None:
+        self.active_cmds: set[str] = set()
+        self.notified_cmds: set[str] = set()
+        self.active_timers: dict[str, str] = {}
 
-    if TASK_CRON_RE.search(content):
-        return
-    if tc_meta is not None and (
-        tc_meta["is_daemon"] or tc_meta["is_cron"] or tc_meta["is_long_unrelated_timer"]
-    ):
-        return
+    def needs_timer(self) -> set[str]:
+        """Return running commands past their first wake-up, or nothing while a timer is open."""
+        return set() if self.active_timers else set(self.notified_cmds)
 
-    tool_name = tc_meta["name"] if tc_meta is not None else ""
-    is_timer = bool(TASK_TIMER_ONESHOT_RE.search(content)) or tool_name == "schedule"
-    if is_timer:
-        cond = tc_meta["timer_cond"] if tc_meta is not None else "never"
-        active_timers[tid] = cond
-        needs_timer.clear()
-        return
+    def end_task(self, tid: str) -> None:
+        """Remove an ended task and the timers that Antigravity cancels with it."""
+        if not tid:
+            return
+        self.active_cmds.discard(tid)
+        self.notified_cmds.discard(tid)
+        self.active_timers = {t: c for t, c in self.active_timers.items() if tid not in (t, c)}
+        if not self.active_cmds:
+            self.active_timers.clear()
 
-    if tool_name in ("run_command", ""):
-        active_cmds.add(tid)
+    def record_tool_result(self, content: str, call: dict[str, Any]) -> None:
+        """Process a GENERIC step: a cancelled task or a new background task."""
+        cancelled = TASK_CANCELLED_RE.search(content)
+        if cancelled:
+            self.end_task(cancelled.group(1))
+            return
+        started = TASK_START_RE.search(content)
+        if not started or call["ignored"] or TASK_CRON_RE.search(content):
+            return
+        if call["name"] == "schedule" or TASK_TIMER_ONESHOT_RE.search(content):
+            self.active_timers[started.group(1)] = call["timer_cond"]
+        elif call["name"] in ("run_command", ""):
+            self.active_cmds.add(started.group(1))
+
+    def record_message(self, content: str) -> None:
+        """Process a SYSTEM_MESSAGE: a task end, a first wake-up or a fired timer."""
+        match = TASK_SENDER_RE.search(content)
+        if not match:
+            return
+        sender = match.group(1)
+        # A message cancels the timers that wait for its sender or for any message. A timer's own message fires it.
+        self.active_timers = {
+            t: c for t, c in self.active_timers.items() if t != sender and c not in ("any", sender)
+        }
+        if TERMINAL_RESULT_RE.search(content):
+            self.end_task(sender)
+        elif STILL_RUNNING_RE.search(content) and sender in self.active_cmds:
+            self.notified_cmds.add(sender)
 
 
-def _record_system_event(
-    content: str,
-    active_cmds: set[str],
-    notified_cmds: set[str],
-    active_timers: dict[str, str],
-    needs_timer: set[str],
-) -> None:
-    """Update active commands/timers from a SYSTEM_MESSAGE delivery."""
-    sender_m = TASK_SENDER_RE.search(content)
-    sender = sender_m.group(1) if sender_m else ""
+def _iter_steps(lines: Iterable[str]) -> Iterator[dict[str, Any]]:
+    """Yield the transcript steps that matter, skipping other lines before the JSON parse."""
+    for raw_line in lines:
+        if not STEP_TYPE_RE.search(raw_line):
+            continue
+        try:
+            step = json.loads(raw_line)
+        except ValueError:
+            continue
+        if isinstance(step, dict):
+            yield step
 
-    # Any incoming message cancels open timers with TimerCondition="any" or matching sender.
-    if sender:
-        for t_id, cond in list(active_timers.items()):
-            if t_id != sender and cond in ("any", sender):
-                del active_timers[t_id]
 
-    if TERMINAL_RESULT_RE.search(content):
-        _discard_task(sender, active_cmds, notified_cmds, active_timers, needs_timer)
-        return
-
-    if STILL_RUNNING_RE.search(content) and sender in active_cmds:
-        notified_cmds.add(sender)
-        needs_timer.add(sender)
-        return
-
-    if sender in active_timers:
-        del active_timers[sender]
-        needs_timer.update(active_cmds & notified_cmds)
-    elif not active_timers and (active_cmds & notified_cmds):
-        needs_timer.update(active_cmds & notified_cmds)
+def _parse_tool_calls(step: dict[str, Any], max_sec: int) -> deque[dict[str, Any]]:
+    """Return the parsed tool calls of a PLANNER_RESPONSE in call order."""
+    tool_calls = step.get("tool_calls")
+    if not isinstance(tool_calls, list):
+        return deque()
+    return deque(_parse_tool_call(tc, max_sec) for tc in tool_calls if isinstance(tc, dict))
 
 
 def _inspect_transcript_lines(
@@ -247,56 +219,20 @@ def _inspect_transcript_lines(
     max_sec: int = DEFAULT_MAX_HEARTBEAT_SEC,
 ) -> tuple[set[str], set[str], set[str]]:
     """Stream transcript JSONL lines and return (active_cmds, active_timer_ids, needs_timer)."""
-    active_cmds: set[str] = set()
-    notified_cmds: set[str] = set()
-    active_timers: dict[str, str] = {}
-    needs_timer: set[str] = set()
-    pending_tools: deque[dict[str, Any]] = deque()
-
-    for raw_line in lines:
-        if (
-            '"PLANNER_RESPONSE"' not in raw_line
-            and '"GENERIC"' not in raw_line
-            and '"SYSTEM_MESSAGE"' not in raw_line
-        ):
-            continue
-        try:
-            obj = json.loads(raw_line)
-        except ValueError:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        kind = obj.get("type")
+    state = _TranscriptState()
+    pending: deque[dict[str, Any]] = deque()
+    for step in _iter_steps(lines):
+        kind = step.get("type")
+        content = str(step.get("content", ""))
         if kind == "PLANNER_RESPONSE":
-            tcs = obj.get("tool_calls")
-            pending_tools.clear()
-            if isinstance(tcs, list):
-                for tc in tcs:
-                    if isinstance(tc, dict):
-                        pending_tools.append(
-                            _extract_tool_meta(
-                                tc, max_sec, active_cmds, notified_cmds, active_timers, needs_timer
-                            )
-                        )
+            pending = _parse_tool_calls(step, max_sec)
+            for call in pending:
+                state.end_task(call["kill_target"])
         elif kind == "GENERIC":
-            tc_meta = pending_tools.popleft() if pending_tools else None
-            _record_generic_step(
-                str(obj.get("content", "")),
-                tc_meta,
-                active_cmds,
-                notified_cmds,
-                active_timers,
-                needs_timer,
-            )
+            state.record_tool_result(content, pending.popleft() if pending else UNKNOWN_CALL)
         elif kind == "SYSTEM_MESSAGE":
-            _record_system_event(
-                str(obj.get("content", "")),
-                active_cmds,
-                notified_cmds,
-                active_timers,
-                needs_timer,
-            )
-    return active_cmds, set(active_timers.keys()), needs_timer
+            state.record_message(content)
+    return state.active_cmds, set(state.active_timers), state.needs_timer()
 
 
 def handle_stop(payload: dict[str, Any], max_sec: int) -> dict[str, Any]:
@@ -315,12 +251,12 @@ def handle_stop(payload: dict[str, Any], max_sec: int) -> dict[str, Any]:
         return {"decision": "allow"}
     try:
         with path.open(encoding="utf-8", errors="replace") as handle:
-            active_cmds, active_timers, needs_timer = _inspect_transcript_lines(handle, max_sec)
+            _, _, needs_timer = _inspect_transcript_lines(handle, max_sec)
     except OSError:
         return {"decision": "allow"}
-    if not active_cmds or active_timers or not needs_timer:
+    if not needs_timer:
         return {"decision": "allow"}
-    target = sorted(needs_timer)[0]
+    target = min(needs_timer)
     return {
         "decision": "continue",
         "reason": (
