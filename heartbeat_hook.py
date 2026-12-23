@@ -236,8 +236,7 @@ def _record_system_event(
 
     if sender in active_timers:
         del active_timers[sender]
-        if active_cmds:
-            needs_timer.update(active_cmds & notified_cmds or active_cmds)
+        needs_timer.update(active_cmds & notified_cmds)
     elif not active_timers and (active_cmds & notified_cmds):
         needs_timer.update(active_cmds & notified_cmds)
 

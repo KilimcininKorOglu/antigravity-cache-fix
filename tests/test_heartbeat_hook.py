@@ -385,6 +385,31 @@ class TestStopStateMachine(unittest.TestCase):
             self.assertEqual(res["decision"], "continue")
             self.assertIn("conv/task-1", res["reason"])
 
+    def test_stop_ignores_fired_timer_when_no_command_had_its_first_heartbeat(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            events = [
+                # The transcript never records an end for this command.
+                _planner([{"name": "run_command", "args": {"CommandLine": "make lint"}}]),
+                _generic("Tool is running as a background task with task id: conv/task-orphan"),
+                _planner([{"name": "run_command", "args": {"CommandLine": "make build"}}]),
+                _generic("Tool is running as a background task with task id: conv/task-build"),
+                _planner(
+                    [
+                        {
+                            "name": "schedule",
+                            "args": {"DurationSeconds": "60", "TimerCondition": '"conv/task-build"'},
+                        }
+                    ]
+                ),
+                _generic(
+                    "Tool is running as a background task with task id: conv/timer-1\n"
+                    "Task Description: Timer: 1m, Prompt: check build"
+                ),
+                _sys_msg("[Message] sender=conv/timer-1 content=check build"),
+            ]
+            tp = _write_transcript(tmp, events)
+            self.assertEqual(hh.handle_stop(_stop_payload(tp), 180), {"decision": "allow"})
+
 
 if __name__ == "__main__":
     unittest.main()
