@@ -57,15 +57,18 @@ chmod +x ~/.gemini/config/hooks/heartbeat_hook.py
 
 ## Configuration
 
-| Environment variable | Default | Meaning                                                                                              |
-|----------------------|---------|------------------------------------------------------------------------------------------------------|
-| `HEARTBEAT_MAX_SEC`  | `180`   | Heartbeat interval in seconds (positive integer). Invalid or non-positive values fall back to `180`. |
+| Option / Variable   | Default | Meaning                                                                                              |
+|---------------------|---------|------------------------------------------------------------------------------------------------------|
+| `--max-sec <sec>`   | `180`   | Preferred cross-platform CLI flag (overrides `HEARTBEAT_MAX_SEC`). Invalid values fall back to `180`. |
+| `HEARTBEAT_MAX_SEC` | `180`   | Heartbeat interval in seconds (positive integer). Invalid or non-positive values fall back to `180`. |
 
-To customize the limit in `~/.gemini/config/hooks.json`:
+To customize the limit in `~/.gemini/config/hooks.json` (recommended cross-platform form):
 
 ```json
-"command": "HEARTBEAT_MAX_SEC=150 python3 ~/.gemini/config/hooks/heartbeat_hook.py"
+"command": "python3 ~/.gemini/config/hooks/heartbeat_hook.py --max-sec 150"
 ```
+
+> **Windows note:** Antigravity runs hook commands via `cmd /c` on Windows, where inline `HEARTBEAT_MAX_SEC=150 ...` fails and `python3` often resolves to the Microsoft Store stub (`exit code 9009`). Use `python` instead of `python3` and pass `--max-sec 150` as a CLI flag.
 
 ## Verification
 

@@ -57,15 +57,18 @@ chmod +x ~/.gemini/config/hooks/heartbeat_hook.py
 
 ## Yapılandırma
 
-| Ortam değişkeni     | Varsayılan | Açıklama                                                                                                        |
-|---------------------|------------|-----------------------------------------------------------------------------------------------------------------|
-| `HEARTBEAT_MAX_SEC` | `180`      | Heartbeat aralığı (saniye, pozitif tam sayı). Geçersiz veya pozitif olmayan değerler `180` olarak kabul edilir. |
+| Seçenek / Değişken  | Varsayılan | Açıklama                                                                                                         |
+|---------------------|------------|------------------------------------------------------------------------------------------------------------------|
+| `--max-sec <sn>`    | `180`      | Tüm işletim sistemlerinde çalışan önerilen CLI bayrağı (`HEARTBEAT_MAX_SEC` değerini ezer). Geçersizse `180`.    |
+| `HEARTBEAT_MAX_SEC` | `180`      | Heartbeat aralığı (saniye, pozitif tam sayı). Geçersiz veya pozitif olmayan değerler `180` olarak kabul edilir.  |
 
-`~/.gemini/config/hooks.json` içinde özel değer vermek için:
+`~/.gemini/config/hooks.json` içinde özel değer vermek için (önerilen platformlar arası kullanım):
 
 ```json
-"command": "HEARTBEAT_MAX_SEC=150 python3 ~/.gemini/config/hooks/heartbeat_hook.py"
+"command": "python3 ~/.gemini/config/hooks/heartbeat_hook.py --max-sec 150"
 ```
+
+> **Windows notu:** Antigravity Windows'ta hook komutlarını `cmd /c` ile çalıştırır; bu yüzden satır içi `HEARTBEAT_MAX_SEC=150 ...` sözdizimi çalışmaz ve `python3` genellikle Microsoft Store kısayoluna (`exit code 9009`) düşer. Windows'ta `python3` yerine `python` kullanın ve özel aralığı `--max-sec 150` bayrağıyla verin.
 
 ## Doğrulama
 
