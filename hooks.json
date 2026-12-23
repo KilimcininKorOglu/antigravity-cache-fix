@@ -1,0 +1,23 @@
+{
+  "cache-heartbeat": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "[ -d / ] && python3 ./heartbeat_hook.py || python ./heartbeat_hook.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "[ -d / ] && python3 ./heartbeat_hook.py || python ./heartbeat_hook.py",
+        "timeout": 10
+      }
+    ]
+  }
+}

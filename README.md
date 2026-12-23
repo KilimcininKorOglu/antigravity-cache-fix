@@ -19,6 +19,22 @@ Community reports describe a short (around 5-minute) prompt cache TTL in Antigra
 
 ## Installation
 
+### Option 1: Install as an Antigravity Plugin (Recommended)
+
+Clone the repository directly into your Antigravity plugins directory — no manual editing of global `~/.gemini/config/hooks.json` required, and you can toggle it live from **Customizations → Plugins**:
+
+**macOS / Linux:**
+```bash
+git clone https://github.com/KilimcininKorOglu/antigravity-cache-fix.git ~/.gemini/config/plugins/antigravity-cache-fix
+```
+
+**Windows (PowerShell):**
+```powershell
+git clone https://github.com/KilimcininKorOglu/antigravity-cache-fix.git "$env:USERPROFILE\.gemini\config\plugins\antigravity-cache-fix"
+```
+
+### Option 2: Manual Installation
+
 1. Copy `heartbeat_hook.py` into your Antigravity hooks directory:
 
 ```bash
