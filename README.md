@@ -2,36 +2,50 @@
 
 [Türkçe](README.tr.md)
 
-A minimal `PreToolUse` + `Stop` hook for Google Antigravity that keeps background commands waking every `180` seconds until they finish, without relying on `AGENTS.md`.
+A `PreToolUse` and `Stop` hook for Google Antigravity. While a command runs in the background, the hook wakes the session every `180` seconds until the command finishes, so the prompt cache stays warm. It needs no rule in `AGENTS.md`.
 
 ## Why This Exists
 
-Community reports describe a short (around 5-minute) prompt cache TTL in Antigravity sessions. When a test suite, build, lint run, or deployment runs in the background past that window without waking the session, the next call resends the full conversation on a cold cache.
+Community reports describe a short prompt cache TTL of about 5 minutes in Antigravity sessions. When a test suite, build, lint run or deployment runs past that window without waking the session, the next call sends the full conversation again on a cold cache.
 
-## How It Works (Two Layers, Any Command Duration)
+## How It Works
 
-1. **`PreToolUse` (`run_command`)**: Uses Antigravity's `overwrite` contract to inject `NotificationTimeoutSeconds: 180` whenever it is missing, invalid, or above `HEARTBEAT_MAX_SEC`. Daemon calls (`IsDaemon: true`) and valid `1..HEARTBEAT_MAX_SEC` values are left untouched.
-2. **`Stop` (no sleeping, no polling loop)**: Because `NotificationTimeoutSeconds` only fires once per command, Antigravity does not offer a built-in repeating interval. When a background task is still running (`fullyIdle: false`) and its previous heartbeat has already fired with no active `schedule` timer in `transcriptPath`, the `Stop` hook returns `decision: "continue"` once and instructs the agent to call `schedule(DurationSeconds=180, TimerCondition="<task-id>")`.
-   - Short commands that finish before `180` seconds never trigger a heartbeat.
-   - Idle turns (`fullyIdle: true`) are never pinged, avoiding wasted quota while waiting for user input.
-   - Commands running 20 minutes or longer chain a fresh 180-second timer every 3 minutes until completion. When the task finishes, `TimerCondition` cancels the open timer.
-   - `continuationActive: true` prevents loops if the agent still stops.
+The hook works in two layers, because `NotificationTimeoutSeconds` fires only once per command and Antigravity has no built-in repeating interval.
+
+1. **`PreToolUse` sets the first wake-up.** The hook sets `NotificationTimeoutSeconds` to `180` on `run_command` calls when the value is missing, invalid or longer than the interval. It does not change a shorter valid value.
+2. **`Stop` sets every later wake-up.** When the agent is about to stop, the hook reads the transcript. If a command is still running, its last wake-up has fired and no timer is open, the hook asks the agent to call `schedule(DurationSeconds=180, TimerCondition="<task-id>")`. This repeats until the command finishes.
+
+What this means in practice:
+
+- Commands that finish within `180` seconds cause no extra wake-up.
+- When several commands run together, one timer covers all of them. If the command that the timer waits for finishes first, the hook asks for a new timer as soon as another command needs one.
+- Daemon calls (`IsDaemon: true`), such as dev servers, and cancelled commands get no heartbeat.
+- The session is not woken while it only waits for your input (`fullyIdle: true`), so no quota is wasted.
+- The hook does not sleep or poll, and it asks at most once per stop, so it cannot cause an endless loop.
 
 ## Installation
 
-### Option 1: Install as an Antigravity Plugin (Recommended)
+You need Python 3.10 or later. The hook has no other dependencies.
 
-Clone the repository directly into your Antigravity plugins directory — no manual editing of global `~/.gemini/config/hooks.json` required, and you can toggle it live from **Customizations → Plugins**:
+Use only one of the two options. With both, the hook is registered twice.
+
+### Option 1: Antigravity Plugin (Recommended)
+
+Clone the repository into your Antigravity plugins directory. You do not have to edit `~/.gemini/config/hooks.json`, and you can turn the plugin on or off under **Customizations → Plugins**.
 
 **macOS / Linux:**
+
 ```bash
 git clone https://github.com/KilimcininKorOglu/antigravity-cache-fix.git ~/.gemini/config/plugins/antigravity-cache-fix
 ```
 
 **Windows (PowerShell):**
+
 ```powershell
 git clone https://github.com/KilimcininKorOglu/antigravity-cache-fix.git "$env:USERPROFILE\.gemini\config\plugins\antigravity-cache-fix"
 ```
+
+To update, run `git pull` in that directory.
 
 ### Option 2: Manual Installation
 
@@ -40,10 +54,9 @@ git clone https://github.com/KilimcininKorOglu/antigravity-cache-fix.git "$env:U
 ```bash
 mkdir -p ~/.gemini/config/hooks
 cp heartbeat_hook.py ~/.gemini/config/hooks/heartbeat_hook.py
-chmod +x ~/.gemini/config/hooks/heartbeat_hook.py
 ```
 
-2. Add both `PreToolUse` and `Stop` entries to `~/.gemini/config/hooks.json`:
+2. Add the `PreToolUse` and `Stop` entries to `~/.gemini/config/hooks.json`:
 
 ```json
 {
@@ -71,28 +84,44 @@ chmod +x ~/.gemini/config/hooks/heartbeat_hook.py
 }
 ```
 
+To update, copy the new `heartbeat_hook.py` over the old one.
+
 ## Configuration
 
-| Option / Variable   | Default | Meaning                                                                                              |
-|---------------------|---------|------------------------------------------------------------------------------------------------------|
-| `--max-sec <sec>`   | `180`   | Preferred cross-platform CLI flag (overrides `HEARTBEAT_MAX_SEC`). Invalid values fall back to `180`. |
-| `HEARTBEAT_MAX_SEC` | `180`   | Heartbeat interval in seconds (positive integer). Invalid or non-positive values fall back to `180`. |
+The default interval is `180` seconds. An invalid value also gives `180`.
 
-To customize the limit in `~/.gemini/config/hooks.json` (recommended cross-platform form):
+| Option              | Meaning                                                                                 |
+|---------------------|-----------------------------------------------------------------------------------------|
+| `--max-sec <sec>`   | Interval in seconds. Works on every operating system and overrides `HEARTBEAT_MAX_SEC`. |
+| `HEARTBEAT_MAX_SEC` | The same interval as an environment variable.                                           |
+
+Add the flag to both the `PreToolUse` and the `Stop` command, so that both layers use the same interval.
+
+Plugin, in the `hooks.json` file of the cloned directory:
+
+```json
+"command": "[ -d / ] && python3 ./heartbeat_hook.py --max-sec 150 || python ./heartbeat_hook.py --max-sec 150"
+```
+
+Manual installation, in `~/.gemini/config/hooks.json`:
 
 ```json
 "command": "python3 ~/.gemini/config/hooks/heartbeat_hook.py --max-sec 150"
 ```
 
-> **Windows note:** Antigravity runs hook commands via `cmd /c` on Windows, where inline `HEARTBEAT_MAX_SEC=150 ...` fails and `python3` often resolves to the Microsoft Store stub (`exit code 9009`). Use `python` instead of `python3` and pass `--max-sec 150` as a CLI flag.
+> **Windows, manual installation:** Antigravity runs hook commands with `cmd /c`. Use `python` instead of `python3`, because `python3` often starts the Microsoft Store stub (`exit code 9009`). Set the interval with `--max-sec`, because the inline form `HEARTBEAT_MAX_SEC=150 ...` does not work in `cmd`. The plugin selects the correct Python command itself.
 
 ## Verification
 
-`PreToolUse` check:
+In the Antigravity CLI, `/hooks` lists the active hooks.
+
+To test the script itself, run these commands in the directory that contains `heartbeat_hook.py`.
+
+A command with a timeout above the interval:
 
 ```bash
 printf '%s' '{"hookEventName":"PreToolUse","toolCall":{"args":{"CommandLine":"make gate","NotificationTimeoutSeconds":300}}}' \
-  | python3 ~/.gemini/config/hooks/heartbeat_hook.py
+  | python3 heartbeat_hook.py
 ```
 
 Expected output:
@@ -101,11 +130,11 @@ Expected output:
 {"decision": "allow", "overwrite": {"NotificationTimeoutSeconds": 180}}
 ```
 
-Daemon call check:
+A daemon call:
 
 ```bash
 printf '%s' '{"hookEventName":"PreToolUse","toolCall":{"args":{"CommandLine":"npm run dev","IsDaemon":true}}}' \
-  | python3 ~/.gemini/config/hooks/heartbeat_hook.py
+  | python3 heartbeat_hook.py
 ```
 
 Expected output:
@@ -114,10 +143,19 @@ Expected output:
 {"decision": "allow"}
 ```
 
-When active inside Antigravity, rewritten calls show this prefix in the tool output:
+In a session, Antigravity adds this line to the output of each command that the hook changed:
 
 ```text
 A pre-tool hook changed the arguments of this tool call before it ran. Changed: NotificationTimeoutSeconds.
+```
+
+## Development
+
+The tests need only Python. CI runs them on Linux, macOS and Windows, and also rejects functions with a cyclomatic complexity above 10.
+
+```bash
+python3 -m unittest discover -s tests
+lizard -C 10 -w heartbeat_hook.py tests
 ```
 
 ## License

@@ -2,48 +2,61 @@
 
 [English](README.md)
 
-Google Antigravity için `AGENTS.md` kuralına ihtiyaç duymadan arka plan komutları bitene kadar her `180` saniyede bir heartbeat zinciri kuran `PreToolUse` + `Stop` hook'u.
+Google Antigravity için bir `PreToolUse` ve `Stop` hook'u. Arka planda bir komut çalışırken, komut bitene kadar oturumu her `180` saniyede bir uyandırır. Böylece prompt cache soğumaz. `AGENTS.md` dosyasına kural eklemeniz gerekmez.
 
-## Neden Kullanılır
+## Neden Gerekli
 
-Topluluk paylaşımlarında Antigravity oturumlarında prompt cache TTL süresinin yaklaşık 5 dakika olduğu belirtilir. Uzun bir test, build, lint veya deploy komutu bu pencereyi hiç bildirim üretmeden geçerse sonraki çağrı tüm konuşmayı soğuk cache üzerinden yeniden gönderir.
+Topluluk paylaşımlarına göre Antigravity oturumlarında prompt cache TTL süresi yaklaşık 5 dakikadır. Bir test, build, lint veya deploy komutu bu süreyi oturumu uyandırmadan aşarsa, sonraki çağrı tüm konuşmayı soğuk cache ile yeniden gönderir.
 
-## Nasıl Çalışır (İki Katman, Komut Süresinden Bağımsız)
+## Nasıl Çalışır
 
-1. **`PreToolUse` (`run_command`)**: Antigravity'nin `overwrite` sözleşmesini kullanarak `NotificationTimeoutSeconds` eksik, geçersiz veya `HEARTBEAT_MAX_SEC` üstündeyse otomatik `180` yazar. Daemon çağrılarına (`IsDaemon: true`) ve `1..HEARTBEAT_MAX_SEC` aralığındaki geçerli değerlere dokunmaz.
-2. **`Stop` (uyumaz, sonsuz döngüye girmez)**: `NotificationTimeoutSeconds` komut başına yalnızca bir kez tetiklendiği için platformda yerleşik tekrarlı interval yoktur. Arka planda bir komut hâlâ çalışırken (`fullyIdle: false`) önceki heartbeat tetiklenmiş ve `transcriptPath` içinde aktif bir `schedule` timer yoksa, `Stop` hook'u bir kez `decision: "continue"` döndürerek agent'ın `schedule(DurationSeconds=180, TimerCondition="<task-id>")` kurmasını ister.
-   - `180` saniyeden önce biten kısa komutlarda hiç ek bildirim üretilmez.
-   - Kullanıcıyı bekleyen boş turn'lerde (`fullyIdle: true`) ping atılmaz, kota harcanmaz.
-   - 20 dakika veya daha uzun süren komutlarda bitene kadar her 3 dakikada bir yeni timer zincirlenir. Komut bittiğinde `TimerCondition` açık timer'ı iptal eder.
-   - `continuationActive: true` kontrolü sonsuz döngüyü engeller.
+`NotificationTimeoutSeconds` komut başına yalnızca bir kez tetiklenir ve Antigravity'de yerleşik bir tekrar aralığı yoktur. Bu nedenle hook iki katmanda çalışır.
+
+1. **`PreToolUse` ilk uyandırmayı ayarlar.** `run_command` çağrılarında `NotificationTimeoutSeconds` eksik, geçersiz veya aralıktan uzunsa hook bu değeri `180` yapar. Daha kısa ve geçerli bir değere dokunmaz.
+2. **`Stop` sonraki uyandırmaları ayarlar.** Agent durmak üzereyken hook transcript'i okur. Bir komut hâlâ çalışıyorsa, son uyandırması tetiklendiyse ve açık bir timer yoksa, agent'tan `schedule(DurationSeconds=180, TimerCondition="<task-id>")` çağrısını yapmasını ister. Bu, komut bitene kadar tekrarlanır.
+
+Bunun pratikteki karşılığı:
+
+- `180` saniye içinde biten komutlar ek bir uyandırmaya neden olmaz.
+- Birden fazla komut birlikte çalışırken tek timer hepsine yeter. Timer'ın beklediği komut önce biterse, hook başka bir komutun ihtiyacı olduğunda yeni timer ister.
+- Dev server gibi daemon çağrıları (`IsDaemon: true`) ve iptal edilen komutlar için heartbeat kurulmaz.
+- Oturum yalnızca sizden yanıt beklerken (`fullyIdle: true`) uyandırılmaz, kota boşa harcanmaz.
+- Hook beklemez ve sürekli kontrol yapmaz. Her duruşta en fazla bir kez istekte bulunur, bu nedenle sonsuz döngüye neden olmaz.
 
 ## Kurulum
 
-### Seçenek 1: Antigravity Eklentisi Olarak Kurulum (Önerilen)
+Python 3.10 veya daha yeni bir sürüm gerekir. Hook'un başka bağımlılığı yoktur.
 
-Repoyu doğrudan Antigravity plugins dizinine klonlayın — global `~/.gemini/config/hooks.json` dosyasını elle düzenlemeniz gerekmez ve **Customizations → Plugins** ekranından canlı olarak açıp kapatabilirsiniz:
+İki seçenekten yalnızca birini kullanın. İkisi birlikte kurulursa hook iki kez kaydedilir.
+
+### Seçenek 1: Antigravity Plugin'i (Önerilen)
+
+Repoyu Antigravity'nin plugins dizinine klonlayın. `~/.gemini/config/hooks.json` dosyasını düzenlemeniz gerekmez. Plugin'i **Customizations → Plugins** ekranından açıp kapatabilirsiniz.
 
 **macOS / Linux:**
+
 ```bash
 git clone https://github.com/KilimcininKorOglu/antigravity-cache-fix.git ~/.gemini/config/plugins/antigravity-cache-fix
 ```
 
 **Windows (PowerShell):**
+
 ```powershell
 git clone https://github.com/KilimcininKorOglu/antigravity-cache-fix.git "$env:USERPROFILE\.gemini\config\plugins\antigravity-cache-fix"
 ```
 
+Güncellemek için bu dizinde `git pull` çalıştırın.
+
 ### Seçenek 2: Manuel Kurulum
 
-1. `heartbeat_hook.py` dosyasını Antigravity hooks dizinine kopyalayın:
+1. `heartbeat_hook.py` dosyasını Antigravity'nin hooks dizinine kopyalayın:
 
 ```bash
 mkdir -p ~/.gemini/config/hooks
 cp heartbeat_hook.py ~/.gemini/config/hooks/heartbeat_hook.py
-chmod +x ~/.gemini/config/hooks/heartbeat_hook.py
 ```
 
-2. `~/.gemini/config/hooks.json` dosyasına hem `PreToolUse` hem `Stop` kayıtlarını ekleyin:
+2. `~/.gemini/config/hooks.json` dosyasına `PreToolUse` ve `Stop` kayıtlarını ekleyin:
 
 ```json
 {
@@ -71,28 +84,44 @@ chmod +x ~/.gemini/config/hooks/heartbeat_hook.py
 }
 ```
 
+Güncellemek için yeni `heartbeat_hook.py` dosyasını eskisinin üzerine kopyalayın.
+
 ## Yapılandırma
 
-| Seçenek / Değişken  | Varsayılan | Açıklama                                                                                                         |
-|---------------------|------------|------------------------------------------------------------------------------------------------------------------|
-| `--max-sec <sn>`    | `180`      | Tüm işletim sistemlerinde çalışan önerilen CLI bayrağı (`HEARTBEAT_MAX_SEC` değerini ezer). Geçersizse `180`.    |
-| `HEARTBEAT_MAX_SEC` | `180`      | Heartbeat aralığı (saniye, pozitif tam sayı). Geçersiz veya pozitif olmayan değerler `180` olarak kabul edilir.  |
+Varsayılan aralık `180` saniyedir. Geçersiz bir değer verilirse de `180` kullanılır.
 
-`~/.gemini/config/hooks.json` içinde özel değer vermek için (önerilen platformlar arası kullanım):
+| Seçenek             | Açıklama                                                                                              |
+|---------------------|-------------------------------------------------------------------------------------------------------|
+| `--max-sec <sn>`    | Saniye olarak aralık. Tüm işletim sistemlerinde çalışır ve `HEARTBEAT_MAX_SEC` değerinin önüne geçer. |
+| `HEARTBEAT_MAX_SEC` | Aynı aralığın ortam değişkeni hali.                                                                   |
+
+İki katmanın aynı aralığı kullanması için flag'i hem `PreToolUse` hem `Stop` komutuna ekleyin.
+
+Plugin kurulumunda, klonlanan dizindeki `hooks.json` dosyasında:
+
+```json
+"command": "[ -d / ] && python3 ./heartbeat_hook.py --max-sec 150 || python ./heartbeat_hook.py --max-sec 150"
+```
+
+Manuel kurulumda, `~/.gemini/config/hooks.json` dosyasında:
 
 ```json
 "command": "python3 ~/.gemini/config/hooks/heartbeat_hook.py --max-sec 150"
 ```
 
-> **Windows notu:** Antigravity Windows'ta hook komutlarını `cmd /c` ile çalıştırır; bu yüzden satır içi `HEARTBEAT_MAX_SEC=150 ...` sözdizimi çalışmaz ve `python3` genellikle Microsoft Store kısayoluna (`exit code 9009`) düşer. Windows'ta `python3` yerine `python` kullanın ve özel aralığı `--max-sec 150` bayrağıyla verin.
+> **Windows'ta manuel kurulum:** Antigravity hook komutlarını `cmd /c` ile çalıştırır. `python3` yerine `python` kullanın, çünkü `python3` çoğu zaman Microsoft Store kısayolunu açar (`exit code 9009`). Aralığı `--max-sec` ile verin, çünkü `HEARTBEAT_MAX_SEC=150 ...` yazımı `cmd` içinde çalışmaz. Plugin doğru Python komutunu kendisi seçer.
 
 ## Doğrulama
 
-`PreToolUse` testi:
+Antigravity CLI'da `/hooks` komutu etkin hook'ları listeler.
+
+Script'in kendisini denemek için bu komutları `heartbeat_hook.py` dosyasının bulunduğu dizinde çalıştırın.
+
+Süresi aralıktan uzun bir komut:
 
 ```bash
 printf '%s' '{"hookEventName":"PreToolUse","toolCall":{"args":{"CommandLine":"make gate","NotificationTimeoutSeconds":300}}}' \
-  | python3 ~/.gemini/config/hooks/heartbeat_hook.py
+  | python3 heartbeat_hook.py
 ```
 
 Beklenen çıktı:
@@ -101,11 +130,11 @@ Beklenen çıktı:
 {"decision": "allow", "overwrite": {"NotificationTimeoutSeconds": 180}}
 ```
 
-Daemon çağrısı testi:
+Bir daemon çağrısı:
 
 ```bash
 printf '%s' '{"hookEventName":"PreToolUse","toolCall":{"args":{"CommandLine":"npm run dev","IsDaemon":true}}}' \
-  | python3 ~/.gemini/config/hooks/heartbeat_hook.py
+  | python3 heartbeat_hook.py
 ```
 
 Beklenen çıktı:
@@ -114,10 +143,19 @@ Beklenen çıktı:
 {"decision": "allow"}
 ```
 
-Hook Antigravity içinde çalıştığında argüman değiştirilen araç çıktısının başında şu bilgi görünür:
+Oturum içinde Antigravity, hook'un değiştirdiği her komutun çıktısına şu satırı ekler:
 
 ```text
 A pre-tool hook changed the arguments of this tool call before it ran. Changed: NotificationTimeoutSeconds.
+```
+
+## Geliştirme
+
+Testler için yalnızca Python yeterlidir. CI, testleri Linux, macOS ve Windows'ta çalıştırır. Cyclomatic complexity değeri 10'u aşan fonksiyonları da reddeder.
+
+```bash
+python3 -m unittest discover -s tests
+lizard -C 10 -w heartbeat_hook.py tests
 ```
 
 ## Lisans
