@@ -429,47 +429,96 @@ class TestStopStateMachine(unittest.TestCase):
 
 
 class TestSecurity(unittest.TestCase):
-    _BANNED_IMPORTS = frozenset(
-        {"subprocess", "socket", "urllib", "http", "ftplib", "ctypes", "pickle", "shutil"}
+    _ALLOWED_IMPORTS = frozenset(
+        {"__future__", "argparse", "collections", "json", "os", "pathlib", "re", "sys", "typing"}
     )
     _BANNED_BUILTINS = frozenset({"eval", "exec", "compile", "__import__"})
-    _BANNED_ATTRS = frozenset({"system", "popen", "write_text", "write_bytes", "unlink", "remove"})
+    # Path.replace is missing here, because its name does not differ from the harmless str.replace.
+    _PATH_WRITES = frozenset(
+        {"write_text", "write_bytes", "touch", "mkdir", "unlink", "rmdir", "rename", "chmod", "symlink_to", "hardlink_to"}
+    )
+
+    @classmethod
+    def _is_unsafe_import(cls, node: ast.AST) -> bool:
+        """Allow only the modules the hook needs, and os only under its own name."""
+        if isinstance(node, ast.Import):
+            return any(
+                alias.name.split(".")[0] not in cls._ALLOWED_IMPORTS or (alias.name == "os" and alias.asname)
+                for alias in node.names
+            )
+        if isinstance(node, ast.ImportFrom):
+            root = (node.module or "").split(".")[0]
+            return root == "os" or root not in cls._ALLOWED_IMPORTS
+        return False
 
     @staticmethod
-    def _imported_roots(tree: ast.AST) -> set[str]:
-        roots: set[str] = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                roots.update(alias.name.split(".")[0] for alias in node.names)
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                roots.add(node.module.split(".")[0])
-        return roots
+    def _is_write_open(node: ast.Call) -> bool:
+        """Treat every mode that is not a literal read mode as a write."""
+        position = 1 if isinstance(node.func, ast.Name) else 0  # open(file, mode), Path.open(mode)
+        modes = node.args[position : position + 1]
+        modes += [kw.value for kw in node.keywords if kw.arg in ("mode", None)]
+        return any(not isinstance(mode, ast.Constant) or mode.value not in ("r", "rt", "rb") for mode in modes)
 
-    @staticmethod
-    def _open_mode(node: ast.Call) -> str:
-        if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant):
-            return str(node.args[1].value)
-        for kw in node.keywords:
-            if kw.arg == "mode" and isinstance(kw.value, ast.Constant):
-                return str(kw.value.value)
-        return "r"
-
-    def _assert_safe_call(self, node: ast.Call) -> None:
+    @classmethod
+    def _is_unsafe_call(cls, node: ast.AST) -> bool:
+        if not isinstance(node, ast.Call):
+            return False
         if isinstance(node.func, ast.Name):
-            self.assertNotIn(node.func.id, self._BANNED_BUILTINS)
-            if node.func.id == "open":
-                self.assertFalse(any(ch in self._open_mode(node) for ch in ("w", "a", "x", "+")))
+            name, banned = node.func.id, cls._BANNED_BUILTINS
         elif isinstance(node.func, ast.Attribute):
-            self.assertNotIn(node.func.attr, self._BANNED_ATTRS)
-            if node.func.attr == "open":
-                self.assertFalse(any(ch in self._open_mode(node) for ch in ("w", "a", "x", "+")))
+            name, banned = node.func.attr, cls._PATH_WRITES
+        else:
+            return False
+        return name in banned or (name == "open" and cls._is_write_open(node))
+
+    @staticmethod
+    def _unsafe_os_uses(nodes: list[ast.AST]) -> list[ast.AST]:
+        """Return every use of os except os.environ, the only part that the hook needs."""
+        environ_owners = {id(n.value) for n in nodes if isinstance(n, ast.Attribute) and n.attr == "environ"}
+        return [n for n in nodes if isinstance(n, ast.Name) and n.id == "os" and id(n) not in environ_owners]
+
+    @classmethod
+    def _unsafe_lines(cls, source: str) -> list[int]:
+        """Return the lines that run a program, use the network or write a file."""
+        nodes = list(ast.walk(ast.parse(source)))
+        unsafe = [n for n in nodes if cls._is_unsafe_import(n) or cls._is_unsafe_call(n)]
+        return sorted({n.lineno for n in unsafe + cls._unsafe_os_uses(nodes)})
 
     def test_hook_source_has_no_exec_network_or_write_calls(self) -> None:
-        tree = ast.parse(HOOK_SCRIPT.read_text(encoding="utf-8"))
-        self.assertTrue(self._imported_roots(tree).isdisjoint(self._BANNED_IMPORTS))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                self._assert_safe_call(node)
+        self.assertEqual(self._unsafe_lines(HOOK_SCRIPT.read_text(encoding="utf-8")), [])
+
+    def test_source_audit_flags_exec_network_and_write_code(self) -> None:
+        for source in (
+            "import subprocess",
+            "def f():\n    import asyncio",
+            "from os import execv",
+            "import os as o",
+            "os.execv('/bin/sh', ['sh'])",
+            "os.rename('a', 'b')",
+            "run = os.system",
+            "eval('1')",
+            "open('a', 'w')",
+            "open('a', mode)",
+            "Path('a').open('w')",
+            "Path('a').open(mode='a')",
+            "Path('a').open(**options)",
+            "Path('a').write_text('x')",
+        ):
+            with self.subTest(source=source):
+                self.assertNotEqual(self._unsafe_lines(source), [])
+
+    def test_source_audit_accepts_harmless_code(self) -> None:
+        for source in (
+            "{1}.remove(1)",
+            "'a'.replace('a', 'b')",
+            "re.compile('a')",
+            "os.environ.get('HEARTBEAT_MAX_SEC')",
+            "open('a')",
+            "Path('a').open(encoding='utf-8')",
+            "Path('a').open('rb')",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(self._unsafe_lines(source), [])
 
     def test_stop_fails_open_on_directory_missing_and_binary_transcript(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
