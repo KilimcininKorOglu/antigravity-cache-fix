@@ -33,7 +33,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
         python-version: ["3.10", "3.12", "3.13"]
     runs-on: ${{ matrix.os }}
     steps:
@@ -45,3 +45,26 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
+
+  # Runs on a self-hosted Mac, because GitHub-hosted macOS runners are often out of capacity.
+  # The runner refuses jobs of fork pull requests, so the job is skipped for them.
+  test-macos:
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12", "3.13"]
+    runs-on: [self-hosted, macOS, openrunner]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # actions/setup-python installs Python with sudo on macOS, and uv does not.
+      - name: Run unit tests
+        env:
+          PYTHON_VERSION: ${{ matrix.python-version }}
+          UV_PYTHON_INSTALL_DIR: ${{ runner.tool_cache }}/uv-python
+        run: >-
+          pipx run uv==0.14.0 run --no-project --managed-python --python "$PYTHON_VERSION"
+          python -m unittest discover -s tests -v
