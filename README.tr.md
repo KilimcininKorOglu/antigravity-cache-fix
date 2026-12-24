@@ -15,6 +15,40 @@ Topluluk paylaşımlarına göre Antigravity oturumlarında prompt cache TTL sü
 1. **`PreToolUse` ilk uyandırmayı ayarlar.** `run_command` çağrılarında `NotificationTimeoutSeconds` eksik, geçersiz veya aralıktan uzunsa hook bu değeri `180` yapar. Daha kısa ve geçerli bir değere dokunmaz.
 2. **`Stop` sonraki uyandırmaları ayarlar.** Agent durmak üzereyken hook transcript'i okur. Bir komut hâlâ çalışıyorsa, son uyandırması tetiklendiyse ve açık bir timer yoksa, agent'tan `schedule(DurationSeconds=180, TimerCondition="<task-id>")` çağrısını yapmasını ister. Bu, komut bitene kadar tekrarlanır.
 
+```mermaid
+flowchart TD
+    Start(["Agent run_command çağırır"]) --> PreHook["PreToolUse hook"]
+
+    subgraph Layer1["Katman 1: PreToolUse (ilk uyandırma)"]
+        PreHook --> IsDaemon{"IsDaemon: true veya geçerli süre ≤ 180 sn?"}
+        IsDaemon -->|Evet| PreAllow["allow (değiştirilmez)"]
+        IsDaemon -->|Hayır| PreOverwrite["allow + overwrite: NotificationTimeoutSeconds = 180"]
+    end
+
+    PreAllow --> BgRun["Komut arka planda çalışır"]
+    PreOverwrite --> BgRun
+
+    BgRun --> FastFinish{"180 sn içinde bitti mi?"}
+    FastFinish -->|Evet| Done(["Komut biter, ek uyandırma olmaz"])
+    FastFinish -->|Hayır| FirstWake["180 sn uyandırması tetiklenir (cache sıcak kalır)"]
+    FirstWake --> AgentStops["Agent turu bitirir → Stop hook"]
+
+    subgraph Layer2["Katman 2: Stop (sonraki uyandırmalar)"]
+        AgentStops --> Guards{"NO_TOOL_CALL, fullyIdle: false, continuationActive ≠ true?"}
+        Guards -->|Hayır| StopAllow1["allow (normal şekilde durur)"]
+        Guards -->|Evet| Replay["transcript.jsonl okunur (aktif komutlar, uyandırmalar, açık timer'lar)"]
+        Replay --> NeedTimer{"Uyandırılmış komut hâlâ çalışıyor ve açık timer yok mu?"}
+        NeedTimer -->|Hayır| StopAllow2["allow (normal şekilde durur)"]
+        NeedTimer -->|Evet| AskSchedule["continue: schedule(180s, TimerCondition=task-id) çağrısı istenir"]
+    end
+
+    AskSchedule --> ScheduleTimer["Agent 180 sn timer kurar ve durur"]
+    ScheduleTimer --> WaitOutcome{"Hangisi önce olur?"}
+    WaitOutcome -->|"Komut biter"| CancelTimer(["TimerCondition timer'ı iptal eder → Bitti"])
+    WaitOutcome -->|"180 sn timer dolar"| NextWake["Oturum uyanır (cache sıcak kalır)"]
+    NextWake --> AgentStops
+```
+
 Bunun pratikteki karşılığı:
 
 - `180` saniye içinde biten komutlar ek bir uyandırmaya neden olmaz.
