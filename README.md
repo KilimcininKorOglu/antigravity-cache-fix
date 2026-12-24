@@ -17,36 +17,16 @@ The hook works in two layers, because `NotificationTimeoutSeconds` fires only on
 
 ```mermaid
 flowchart TD
-    Start(["Agent calls run_command"]) --> PreHook["PreToolUse hook"]
-
-    subgraph Layer1["Layer 1: PreToolUse (first wake-up)"]
-        PreHook --> IsDaemon{"IsDaemon: true or valid timeout ≤ 180s?"}
-        IsDaemon -->|Yes| PreAllow["allow (leave unchanged)"]
-        IsDaemon -->|No| PreOverwrite["allow + overwrite: NotificationTimeoutSeconds = 180"]
-    end
-
-    PreAllow --> BgRun["Command runs in background"]
-    PreOverwrite --> BgRun
-
-    BgRun --> FastFinish{"Finishes within 180s?"}
-    FastFinish -->|Yes| Done(["Command finishes, no extra wake-up"])
-    FastFinish -->|No| FirstWake["180s wake-up fires (cache stays warm)"]
-    FirstWake --> AgentStops["Agent finishes turn → Stop hook"]
-
-    subgraph Layer2["Layer 2: Stop (later wake-ups)"]
-        AgentStops --> Guards{"NO_TOOL_CALL, fullyIdle: false, continuationActive ≠ true?"}
-        Guards -->|No| StopAllow1["allow (stop normally)"]
-        Guards -->|Yes| Replay["Replay transcript.jsonl (active commands, wake-ups, open timers)"]
-        Replay --> NeedTimer{"Notified command still running and no open timer?"}
-        NeedTimer -->|No| StopAllow2["allow (stop normally)"]
-        NeedTimer -->|Yes| AskSchedule["continue: ask agent to call schedule(180s, TimerCondition=task-id)"]
-    end
-
-    AskSchedule --> ScheduleTimer["Agent sets 180s timer and stops"]
-    ScheduleTimer --> WaitOutcome{"What happens first?"}
-    WaitOutcome -->|"Command finishes"| CancelTimer(["TimerCondition cancels timer → Done"])
-    WaitOutcome -->|"180s timer fires"| NextWake["Session wakes (cache stays warm)"]
-    NextWake --> AgentStops
+    start(["Agent calls run_command"]) --> daemon{"IsDaemon: true?"}
+    daemon -->|Yes| none(["No heartbeat"])
+    daemon -->|No| first["PreToolUse hook sets the first wake-up to 180s (keeps a shorter valid value)"]
+    first --> wait{"What happens first?"}
+    wait -->|"Command finishes"| done(["Done, no extra wake-up"])
+    wait -->|"Wake-up fires"| wake["Session wakes, cache stays warm"]
+    wake --> check{"Stop hook: command still running and no open timer?"}
+    check -->|No| rest(["Agent stops, no new timer"])
+    check -->|Yes| timer["Hook asks the agent to call schedule(180s, TimerCondition=task-id)"]
+    timer --> wait
 ```
 
 What this means in practice:

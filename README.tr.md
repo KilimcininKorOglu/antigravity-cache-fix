@@ -17,36 +17,16 @@ Topluluk paylaşımlarına göre Antigravity oturumlarında prompt cache TTL sü
 
 ```mermaid
 flowchart TD
-    Start(["Agent run_command çağırır"]) --> PreHook["PreToolUse hook"]
-
-    subgraph Layer1["Katman 1: PreToolUse (ilk uyandırma)"]
-        PreHook --> IsDaemon{"IsDaemon: true veya geçerli süre ≤ 180 sn?"}
-        IsDaemon -->|Evet| PreAllow["allow (değiştirilmez)"]
-        IsDaemon -->|Hayır| PreOverwrite["allow + overwrite: NotificationTimeoutSeconds = 180"]
-    end
-
-    PreAllow --> BgRun["Komut arka planda çalışır"]
-    PreOverwrite --> BgRun
-
-    BgRun --> FastFinish{"180 sn içinde bitti mi?"}
-    FastFinish -->|Evet| Done(["Komut biter, ek uyandırma olmaz"])
-    FastFinish -->|Hayır| FirstWake["180 sn uyandırması tetiklenir (cache sıcak kalır)"]
-    FirstWake --> AgentStops["Agent turu bitirir → Stop hook"]
-
-    subgraph Layer2["Katman 2: Stop (sonraki uyandırmalar)"]
-        AgentStops --> Guards{"NO_TOOL_CALL, fullyIdle: false, continuationActive ≠ true?"}
-        Guards -->|Hayır| StopAllow1["allow (normal şekilde durur)"]
-        Guards -->|Evet| Replay["transcript.jsonl okunur (aktif komutlar, uyandırmalar, açık timer'lar)"]
-        Replay --> NeedTimer{"Uyandırılmış komut hâlâ çalışıyor ve açık timer yok mu?"}
-        NeedTimer -->|Hayır| StopAllow2["allow (normal şekilde durur)"]
-        NeedTimer -->|Evet| AskSchedule["continue: schedule(180s, TimerCondition=task-id) çağrısı istenir"]
-    end
-
-    AskSchedule --> ScheduleTimer["Agent 180 sn timer kurar ve durur"]
-    ScheduleTimer --> WaitOutcome{"Hangisi önce olur?"}
-    WaitOutcome -->|"Komut biter"| CancelTimer(["TimerCondition timer'ı iptal eder → Bitti"])
-    WaitOutcome -->|"180 sn timer dolar"| NextWake["Oturum uyanır (cache sıcak kalır)"]
-    NextWake --> AgentStops
+    start(["Agent run_command çağırır"]) --> daemon{"IsDaemon: true mu?"}
+    daemon -->|Evet| none(["Heartbeat kurulmaz"])
+    daemon -->|Hayır| first["PreToolUse hook'u ilk uyandırmayı 180 saniyeye ayarlar (daha kısa ve geçerli değeri korur)"]
+    first --> wait{"Hangisi önce olur?"}
+    wait -->|"Komut biter"| done(["Bitti, ek uyandırma olmaz"])
+    wait -->|"Uyandırma tetiklenir"| wake["Oturum uyanır, cache sıcak kalır"]
+    wake --> check{"Stop hook'u: komut hâlâ çalışıyor ve açık timer yok mu?"}
+    check -->|Hayır| rest(["Agent durur, yeni timer kurulmaz"])
+    check -->|Evet| timer["Hook, agent'tan schedule(180s, TimerCondition=task-id) çağrısını ister"]
+    timer --> wait
 ```
 
 Bunun pratikteki karşılığı:
